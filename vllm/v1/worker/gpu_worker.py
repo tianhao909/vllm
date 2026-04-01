@@ -7,6 +7,13 @@ import os
 from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any, Optional, Union
 
+# ======== REVATI PATCH (1/3): Import ========
+from revati.hook.vllm_patch import (REVATI_ENABLED,
+                                    init_revati_components,
+                                    extract_batch_info,
+                                    do_time_jump)
+# ======== END REVATI PATCH (1/3) ========
+
 import torch
 import torch.distributed
 import torch.nn as nn
@@ -58,6 +65,10 @@ class Worker(WorkerBase):
                          rank=rank,
                          distributed_init_method=distributed_init_method,
                          is_driver_worker=is_driver_worker)
+
+        # ======== REVATI PATCH (2/3): Init TimeKeeper + Predictor ========
+        self._revati_ctx = init_revati_components(rank, vllm_config)
+        # ======== END REVATI PATCH (2/3) ========
 
         if self.model_config.trust_remote_code:
             # note: lazy import to avoid importing torch before initializing
@@ -446,6 +457,16 @@ class Worker(WorkerBase):
 
         output = self.model_runner.execute_model(scheduler_output,
                                                  intermediate_tensors)
+
+        # ======== REVATI PATCH (3/3): Time Jump after batch execution ========
+        # 在 CUDA Emulation 模式下，forward pass 瞬间完成（kernel 都是 NO-OP）。
+        # 这里注入时间跳跃，模拟真实 GPU 执行耗时，让 scheduler 感受到
+        # 正确的时间流逝，保持 batching 决策的因果正确性。
+        if self._revati_ctx is not None and forward_pass:
+            batch_info = extract_batch_info(scheduler_output)
+            do_time_jump(self._revati_ctx, batch_info)
+        # ======== END REVATI PATCH (3/3) ========
+
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput)):
             return output
 
